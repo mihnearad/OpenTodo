@@ -777,6 +777,14 @@ html, body, #root {
   @apply z-sticky;
   background-color: var(--color-canvas);
 }
+/* Local patch: the backdrop hides the top of .phone-glow, so the glow started at a hard
+   edge below the status bar. A short fade from the canvas colour softens that edge. Zero
+   height when there is no top inset. */
+[data-status-bar-backdrop]::after {
+  content: ''; position: absolute; inset: 100% 0 auto; pointer-events: none;
+  height: min(var(--safe-top), 1.25rem);
+  background: linear-gradient(to bottom, var(--color-canvas), transparent);
+}
 /* Follow the visible viewport on phones (iOS toolbars), where supported. */
 @supports (height: 100dvh) {
   #root { height: 100dvh; }
