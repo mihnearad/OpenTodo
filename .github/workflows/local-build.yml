@@ -1,0 +1,113 @@
+name: Local build
+
+# Builds ghcr.io/<owner>/opentodo from the newest upstream main plus the patches in
+# patches/. Upstream's own workflows are removed in this fork on purpose.
+#
+# Why the merge result is not pushed: GITHUB_TOKEN may not push commits that touch
+# .github/workflows, and upstream's history does. So each run checks out a fresh upstream
+# main, applies patches/*.patch to it, and publishes only the image.
+#
+# A run builds when upstream main has a commit that no image carries yet, or when started
+# by hand. If a patch no longer applies, the run opens one issue and fails.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: local-build
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+  issues: write
+
+env:
+  UPSTREAM: OpenTodoApp/OpenTodo
+  IMAGE: ghcr.io/${{ github.repository_owner }}/opentodo
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout this fork (patches)
+        uses: actions/checkout@v4
+        with:
+          path: fork
+
+      - name: Checkout upstream main
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: main
+          path: src
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide whether to build
+        id: plan
+        run: |
+          sha=$(git -C src rev-parse HEAD)
+          short=$(printf '%.12s' "$sha")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"; echo "Manual run: building."
+          elif docker manifest inspect "$IMAGE:src-$short" >/dev/null 2>&1; then
+            echo "build=false" >> "$GITHUB_OUTPUT"; echo "Image for upstream $short already exists."
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"; echo "New upstream commit $short: building."
+          fi
+
+      - name: Apply patches
+        id: patch
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          cd src
+          for p in ../fork/patches/*.patch; do
+            echo "Applying $p"
+            git apply --check "$p" && git apply "$p" || { echo "failed=$p" >> "$GITHUB_OUTPUT"; exit 1; }
+          done
+
+      - name: Open an issue when a patch fails
+        if: failure() && steps.patch.outputs.failed != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          title="Patch no longer applies to upstream main"
+          if [ -z "$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number')" ]; then
+            gh issue create --title "$title" \
+              --body "${{ steps.patch.outputs.failed }} does not apply to upstream commit ${{ steps.plan.outputs.sha }}. Rebase the change in patches/, then rerun the Local build workflow. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          fi
+
+      - name: Set up Buildx
+        if: steps.plan.outputs.build == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        if: steps.plan.outputs.build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: src
+          push: true
+          platforms: linux/amd64
+          build-args: |
+            VERSION=dev
+            OPENTODO_BUILD=preview
+            SOURCE_COMMIT=${{ steps.plan.outputs.sha }}
+          tags: |
+            ${{ env.IMAGE }}:local
+            ${{ env.IMAGE }}:src-${{ steps.plan.outputs.short }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.plan.outputs.sha }}
+            org.opencontainers.image.description=OpenTodo (upstream main) with local patches
